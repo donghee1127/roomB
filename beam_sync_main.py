@@ -353,6 +353,50 @@ class DutLink:
             self.client.close()
 
 
+DUT_EMERGENCY_RECONNECT_S = 150   # 비상 차단 시 파이 재접속을 기다리는 최대 시간 (재부팅 대비)
+
+
+def dut_emergency_off(host, user, password, remote_dir, link_cls=None, wait_s=DUT_EMERGENCY_RECONNECT_S):
+    """기존 연결과 무관하게 '새 SSH 연결'로 DUT 전원을 차단한다.
+    - 파이가 재부팅 중이면 접속될 때까지 재시도
+    - 남아 있는(멈춘) 에이전트 프로세스를 정리한 뒤 module.power_off() 실행
+    성공하면 True, 실패하면 DutError."""
+    link_cls = link_cls or DutLink
+    deadline = time.monotonic() + wait_s
+    while True:
+        link = link_cls(host, user, password, remote_dir, 0)
+        try:
+            link.connect()
+            break
+        except DutError as e:
+            link.close()
+            if time.monotonic() > deadline:
+                raise DutError(f"비상 차단 실패 - {wait_s:g}s 동안 재접속 불가 ({e}). "
+                               "파이/DUT 전원을 직접 차단하세요.")
+            log(f"[DUT] 비상 차단: 재접속 대기 중... ({e})")
+            time.sleep(5)
+    try:
+        log("[DUT] 비상 차단: 접속됨. 남은 에이전트 정리 후 power off (약 25초) ...")
+        link.upload()
+        # [b]eam... : pkill 이 이 명령을 실행하는 셸 자신과 매칭되지 않게 하는 정규식 트릭
+        cmd = (f"pkill -f '[b]eam_sync_agent.py'; sleep 1; cd ~/{remote_dir} && "
+               "python3 -u -c 'import module as m; m.gpio_setup(); m.power_off()'")
+        chan = link.client.get_transport().open_session()
+        chan.set_combine_stderr(True)
+        chan.exec_command(cmd)
+        for line in chan.makefile("r"):
+            line = line.rstrip()
+            if line:
+                log(f"[DUT] {line}")
+        rc = chan.recv_exit_status()
+        if rc != 0:
+            raise DutError(f"power off 스크립트 종료 코드 {rc}")
+        log("[DUT] 비상 차단 완료")
+        return True
+    finally:
+        link.close()
+
+
 class NullDut:
     """--no-dut 용 더미."""
     def connect(self): pass
@@ -374,6 +418,7 @@ def parse_args():
     p.add_argument("--no-dut", action="store_true", help="DUT 없이 포지셔너만")
     p.add_argument("--no-pos", action="store_true", help="포지셔너 없이 DUT만")
     p.add_argument("--com", default=POS_COM, help="포지셔너 시리얼 포트 (default: %(default)s)")
+    p.add_argument("--off", action="store_true", help="시퀀스 없이 DUT 전원만 차단 (DUT 가 켜진 채 남았을 때)")
     return p.parse_args()
 
 
@@ -411,6 +456,13 @@ def sleep_with_keepalive(seconds, dut):
 def main():
     args = parse_args()
 
+    if args.off:
+        try:
+            dut_emergency_off(DUT_HOST, DUT_USER, DUT_PASSWORD, DUT_REMOTE_DIR)
+        except DutError as e:
+            log(f"[ERROR] {e}")
+        return
+
     beam_angles = []
     for beam_deg, _ in STEPS:
         if beam_deg not in beam_angles:
@@ -432,6 +484,7 @@ def main():
         DUT_HOST, DUT_USER, DUT_PASSWORD, DUT_REMOTE_DIR, AGENT_WATCHDOG_S)
 
     dut_started = False
+    dut_broken = False
     pos_opened = False
     try:
         # --- 포지셔너 연결 ---
@@ -497,16 +550,27 @@ def main():
     except KeyboardInterrupt:
         log("Ctrl+C 감지 -> 안전 종료")
     except (PositionerError, DutError, OSError) as e:
+        dut_broken = isinstance(e, DutError)
         log(f"[ERROR] {type(e).__name__}: {e} -> 안전 종료")
     finally:
         if dut_started:
-            try:
-                log("[DUT] power off (약 25초) ...")
-                dut.request("OFF", timeout=120)
-                dut.request("QUIT")
-            except Exception as e:
-                log(f"[DUT][warn] 정상 종료 실패 ({e}). 에이전트가 연결 끊김을 감지해 스스로 전원을 차단합니다.")
-        dut.close()
+            off_ok = False
+            if not dut_broken:
+                try:
+                    log("[DUT] power off (약 25초) ...")
+                    dut.request("OFF", timeout=120)
+                    dut.request("QUIT")
+                    off_ok = True
+                except Exception as e:
+                    log(f"[DUT][warn] 정상 종료 실패 ({e})")
+            dut.close()
+            if not off_ok and not args.no_dut:
+                try:
+                    dut_emergency_off(DUT_HOST, DUT_USER, dut.password, DUT_REMOTE_DIR)
+                except DutError as e:
+                    log(f"[ERROR] {e}")
+        else:
+            dut.close()
 
         if pos_opened:
             if POS_RETURN_ZERO and not args.no_pos:

@@ -135,6 +135,7 @@ def run_sequence(cfg, stop, emit):
     csv_path = os.path.join(bsm.LOG_DIR, f"beam_sync_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
 
     dut_started = False
+    dut_broken = False   # SSH 링크가 이미 죽었으면 기존 채널로 OFF 를 보내지 않고 바로 비상 차단
     pos_opened = False
     result = "완료"
     try:
@@ -222,24 +223,38 @@ def run_sequence(cfg, stop, emit):
         log("[정지] 요청 -> 안전 종료")
     except Exception as e:
         result = "오류"
+        dut_broken = isinstance(e, bsm.DutError)
         log(f"[ERROR] {type(e).__name__}: {e} -> 안전 종료")
         if not isinstance(e, (bsm.PositionerError, bsm.DutError, OSError, ValueError)):
             log(traceback.format_exc())
     finally:
         emit("status", "안전 종료 중")
         emit("step", (None, None, "종료 처리 중"))
-        if dut_started:
+        off_ok = False
+        if dut_started and not dut_broken:
             try:
                 log("[DUT] power off (약 25초) ...")
                 dut.request("OFF", timeout=120)
                 dut.request("QUIT")
-                emit("beam", None)
+                off_ok = True
             except Exception as e:
-                log(f"[DUT][warn] 정상 종료 실패 ({e}). 에이전트가 연결 끊김을 감지해 스스로 전원을 차단합니다.")
+                log(f"[DUT][warn] 정상 종료 실패 ({e})")
         try:
             dut.close()
         except Exception:
             pass
+        if dut_started and cfg["use_dut"] and not off_ok:
+            emit("status", "DUT 비상 차단 중")
+            try:
+                bsm.dut_emergency_off(cfg["dut_host"], cfg["dut_user"], cfg["dut_password"] or None,
+                                      bsm.DUT_REMOTE_DIR, link_cls=GuiDutLink)
+                off_ok = True
+            except Exception as e:
+                log(f"[ERROR] {e}")
+                emit("alert", "DUT 전원을 끄지 못했습니다.\n파이 상태를 확인하고 [DUT 전원 차단] 버튼을 "
+                              "다시 누르거나 DUT 전원을 직접 차단하세요.")
+        if off_ok or not dut_started:
+            emit("beam", None)
 
         if pos_opened:
             if cfg["return_zero"] and cfg["use_pos"]:
@@ -262,7 +277,8 @@ def run_sequence(cfg, stop, emit):
 class App(tk.Tk):
     STATUS_COLORS = {
         "대기": "#555555", "연결 중": "#b8860b", "DUT 초기화 중": "#b8860b", "실행 중": "#1a7f37",
-        "정지 요청됨": "#c25e00", "안전 종료 중": "#c25e00", "완료": "#0b5cad",
+        "정지 요청됨": "#c25e00", "안전 종료 중": "#c25e00", "DUT 비상 차단 중": "#c62828",
+        "DUT 전원 차단 중": "#c25e00", "완료": "#0b5cad",
         "사용자 정지": "#0b5cad", "오류": "#c62828",
     }
 
@@ -390,8 +406,10 @@ class App(tk.Tk):
         self.stop_btn = ttk.Button(bf, text="■  정지", style="Stop.TButton", command=self._stop,
                                    state="disabled")
         self.stop_btn.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+        self.off_btn = ttk.Button(bf, text="⚠ DUT 전원 차단 (켜진 채 남았을 때)", command=self._dut_off)
+        self.off_btn.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(bf, text="로그 폴더 열기", command=self._open_log_dir).grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
         # --- 상태 표시 ---
         sf = ttk.LabelFrame(right, text=" 상태 ", padding=8)
@@ -607,6 +625,7 @@ class App(tk.Tk):
         self._set_status("연결 중")
         self._apply_states(running=True)
         self.start_btn.configure(state="disabled")
+        self.off_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.worker = threading.Thread(target=run_sequence, args=(cfg, self.stop_event, self._emit), daemon=True)
         self.worker.start()
@@ -617,6 +636,37 @@ class App(tk.Tk):
             self._set_status("정지 요청됨")
             self._log_local("[정지] 요청됨 - 진행 중인 명령이 끝나면 안전 종료합니다 (DUT 전원 차단, 0도 복귀)")
             self.stop_btn.configure(state="disabled")
+
+    def _dut_off(self):
+        """시퀀스와 별개로 새 SSH 연결을 열어 DUT 전원만 차단한다."""
+        if self.worker and self.worker.is_alive():
+            return
+        cfg = self._collect_config()
+        if cfg is None:
+            return
+        if not messagebox.askyesno("DUT 전원 차단",
+                                   f"{cfg['dut_user']}@{cfg['dut_host']} 에 접속해서 DUT 전원을 차단합니다.\n"
+                                   "(남아 있는 에이전트를 정리하고 약 25초 걸립니다) 진행할까요?"):
+            return
+
+        def job():
+            result = "완료"
+            try:
+                bsm.dut_emergency_off(cfg["dut_host"], cfg["dut_user"], cfg["dut_password"] or None,
+                                      bsm.DUT_REMOTE_DIR, link_cls=GuiDutLink, wait_s=30)
+                self._emit("beam", None)
+            except Exception as e:
+                result = "오류"
+                bsm.log(f"[ERROR] {e}")
+            self._emit("finished", result)
+
+        self.stop_event.clear()
+        self._set_status("DUT 전원 차단 중")
+        self._apply_states(running=True)
+        self.start_btn.configure(state="disabled")
+        self.off_btn.configure(state="disabled")
+        self.worker = threading.Thread(target=job, daemon=True)
+        self.worker.start()
 
     def _emit(self, kind, value):
         self.events.put((kind, value))
@@ -644,6 +694,8 @@ class App(tk.Tk):
                         self.cycle_var.set(f"{cycle} / {step}")
                     self.phase_var.set(phase)
                     self._highlight_step(step)
+                elif kind == "alert":
+                    messagebox.showerror("DUT 전원 차단 실패", value)
                 elif kind == "finished":
                     self._on_finished(value)
         except queue.Empty:
@@ -660,6 +712,7 @@ class App(tk.Tk):
         self._highlight_step(None)
         self._apply_states(running=False)
         self.start_btn.configure(state="normal")
+        self.off_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         if self.closing:
             self.destroy()

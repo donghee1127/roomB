@@ -80,6 +80,9 @@ POS_AXIS = "AZI"           # 틸트할 축: "AZI" 또는 "ELV"
 POS_SPEED = 5              # 1~10
 POS_TOL_DEG = 0.3          # 도착 판정 허용 오차
 POS_MOVE_TIMEOUT_S = 90    # 이동 타임아웃
+POS_STALL_S = 5.0          # 이동 명령 후 이 시간 동안 각도 변화가 없으면 명령이 씹힌 것으로 보고 재전송
+POS_STALL_DEG = 0.1        # 이보다 작은 각도 변화는 '안 움직임'으로 판단
+POS_MAX_RESEND = 3         # 이동 명령 최대 재전송 횟수
 POS_RETURN_ZERO = True     # 종료 시 0도로 복귀
 
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
@@ -152,8 +155,29 @@ class Positioner:
                 raise PositionerError(f"response timeout (buffer={self.buf!r})")
             self.buf += self._read_chunk()
 
-    def query(self, cmd, timeout=3.0):
+    def _flush_input(self):
+        """명령 전송 전에 포트에 남아 있는 늦은 응답/잡음을 버린다 (응답 어긋남 방지)."""
+        stale = self.buf
         self.buf = b""
+        if self.transport == "serial":
+            n = self.dev.in_waiting
+            if n:
+                stale += self.dev.read(n)
+        else:
+            self.dev.settimeout(0)
+            try:
+                while True:
+                    chunk = self.dev.recv(4096)
+                    if not chunk:
+                        break
+                    stale += chunk
+            except (BlockingIOError, socket.timeout):
+                pass
+        if stale.strip():
+            log(f"[POS][warn] 남아 있던 데이터 버림: {stale!r}")
+
+    def query(self, cmd, timeout=3.0):
+        self._flush_input()
         self._write(cmd)
         return self._readline(timeout)
 
@@ -173,15 +197,38 @@ class Positioner:
         self.command(f"{axis}:MOVE {deg:g}")
 
     def wait_arrival(self, axis, target, tol, timeout, idle=None):
-        """현재각을 폴링해서 목표각 +-tol 안에 연속 2회 들어오면 도착으로 판정."""
+        """현재각을 폴링해서 목표각 +-tol 안에 연속 2회 들어오면 도착으로 판정.
+        목표에 도착하지 않았는데 POS_STALL_S 초 동안 각도 변화가 없으면
+        이동 명령이 씹힌 것으로 보고 같은 명령을 재전송한다 (최대 POS_MAX_RESEND 회)."""
         deadline = time.monotonic() + timeout
         hits = 0
         cur = None
+        ref = None          # 정지 판정 기준 각도
+        ref_t = 0.0
+        resends = 0
         while time.monotonic() < deadline:
             cur = self.angle(axis)
-            hits = hits + 1 if abs(cur - target) <= tol else 0
-            if hits >= 2:
-                return cur
+            now = time.monotonic()
+            if abs(cur - target) <= tol:
+                hits += 1
+                if hits >= 2:
+                    if resends:
+                        log(f"[POS] 재전송 후 도착 ({resends}회 재전송)")
+                    return cur
+            else:
+                hits = 0
+                if ref is None or abs(cur - ref) > POS_STALL_DEG:
+                    ref, ref_t = cur, now        # 움직이는 중 -> 정지 타이머 리셋
+                elif now - ref_t >= POS_STALL_S:
+                    if resends >= POS_MAX_RESEND:
+                        raise PositionerError(
+                            f"positioner not moving: target {target:g}, stuck at {cur:g} "
+                            f"({resends}회 재전송 후에도 움직이지 않음)")
+                    resends += 1
+                    log(f"[POS][warn] {POS_STALL_S:g}s 동안 {cur:g}도에서 움직이지 않음 -> "
+                        f"이동 명령 재전송 ({resends}/{POS_MAX_RESEND}): {axis}:MOVE {target:g}")
+                    self.move(axis, target)
+                    ref = None
             if idle:
                 idle()
             time.sleep(0.2)

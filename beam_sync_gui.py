@@ -117,7 +117,8 @@ def run_sequence(cfg, stop, emit):
             time.sleep(min(remaining, 0.1))
             dut.keepalive()
 
-    steps = [(cfg["beam_sign"] * a, a) for a in cfg["sequence"]]
+    # + 0.0 : -1 * 0.0 = -0.0 이 '-0' 으로 표시되는 것 방지
+    steps = [(cfg["beam_sign"] * a + 0.0, a) for a in cfg["sequence"]]
     beam_angles = list(dict.fromkeys(b for b, _ in steps))
     beam_idx = {deg: i for i, deg in enumerate(beam_angles)}
     hw_angles = [bsm.HW_ANGLE_OVERRIDE.get(a, a) for a in beam_angles]
@@ -518,7 +519,7 @@ class App(tk.Tk):
         except ValueError:
             return
         for i, a in enumerate(seq):
-            self.step_tree.insert("", "end", iid=str(i), values=(i, f"{a:+g}°", f"{sign * a:+g}°"))
+            self.step_tree.insert("", "end", iid=str(i), values=(i, f"{a:+g}°", f"{sign * a + 0.0:+g}°"))
 
     def _highlight_step(self, step):
         for iid in self.step_tree.get_children():

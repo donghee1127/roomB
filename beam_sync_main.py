@@ -53,7 +53,7 @@ DWELL_S = 5.0          # 빔 인가 후 대기 시간 (초)
 # --- DUT (라즈베리파이) ---
 DUT_HOST = "192.168.0.8"
 DUT_USER = "nsg"
-DUT_PASSWORD = None    # None 이면 실행 시 입력받음 (SSH 키가 설정돼 있으면 키 우선 사용)
+DUT_PASSWORD = "jsl12345"   # SSH 비밀번호 (None 이면 실행 시 입력받음)
 DUT_REMOTE_DIR = "beam_sync"   # 파이 홈 디렉토리 기준 업로드 폴더
 BIAS_VAL = 0x02        # PA_BIAS 레지스터 (0x029~0x02C) 값 - beam_tilt_demo.py 와 동일
 GAIN_VAL = 0xA5        # 전 칩/채널 공통 gain index

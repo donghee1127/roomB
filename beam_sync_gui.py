@@ -82,7 +82,9 @@ class GuiDutLink(bsm.DutLink):
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
             if self.password:
-                self.client.connect(self.host, username=self.user, password=self.password, timeout=10)
+                # 비밀번호가 있으면 SSH 키를 건너뛰고 바로 비밀번호로 로그인
+                self.client.connect(self.host, username=self.user, password=self.password, timeout=10,
+                                    look_for_keys=False, allow_agent=False)
             else:
                 try:
                     self.client.connect(self.host, username=self.user, timeout=10)
@@ -286,7 +288,7 @@ class App(tk.Tk):
             if key not in DEFAULTS:
                 continue
             self.v[key] = tk.BooleanVar(value=val) if isinstance(DEFAULTS[key], bool) else tk.StringVar(value=val)
-        self.v["dut_password"] = tk.StringVar()
+        self.v["dut_password"] = tk.StringVar(value=bsm.DUT_PASSWORD or "")
 
         self._build()
         self._refresh_ports()
@@ -343,7 +345,7 @@ class App(tk.Tk):
             self._entry(f, 5, "Gain", "gain"),
             self._entry(f, 6, "CAL 샘플 번호", "cal_sample"),
         ]
-        ttk.Label(f, text="(SSH 키가 있으면 비밀번호 비워도 됨)", foreground="#777").grid(
+        ttk.Label(f, text="(비밀번호 기본값: beam_sync_main.py 의 DUT_PASSWORD)", foreground="#777").grid(
             row=7, column=0, columnspan=2, sticky="w")
 
         # --- 포지셔너 ---
@@ -541,7 +543,8 @@ class App(tk.Tk):
             cfg["use_dut"] = g("use_dut")
             cfg["dut_host"] = g("dut_host").strip()
             cfg["dut_user"] = g("dut_user").strip()
-            cfg["dut_password"] = g("dut_password")
+            # 입력칸이 비어 있으면 beam_sync_main.py 의 DUT_PASSWORD 사용
+            cfg["dut_password"] = g("dut_password") or (bsm.DUT_PASSWORD or "")
             cfg["bias"] = int(g("bias"), 0)
             cfg["gain"] = int(g("gain"), 0)
             cfg["cal_sample"] = int(g("cal_sample"))

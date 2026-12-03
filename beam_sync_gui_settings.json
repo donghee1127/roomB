@@ -1,0 +1,22 @@
+{
+  "sequence": "-30, -10, 0, 10, 30, 10, 0, -10",
+  "beam_sign": "-1",
+  "beam_delay": "1",
+  "dwell": "5",
+  "cycles": "0",
+  "use_dut": true,
+  "dut_host": "192.168.0.8",
+  "dut_user": "nsg",
+  "bias": "0x15",
+  "gain": "0x9C",
+  "cal_sample": "1",
+  "use_pos": true,
+  "pos_transport": "serial",
+  "pos_com": "COM17",
+  "pos_baud": "9600",
+  "pos_host": "192.168.5.20",
+  "pos_port": "1001",
+  "pos_axis": "AZI",
+  "pos_speed": "5",
+  "return_zero": true
+}

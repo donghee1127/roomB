@@ -1,0 +1,2 @@
+﻿cycle,step,beam_deg,beam_idx,pos_target_deg,pos_actual_deg,t_pos_arrived,t_beam_ack,t_dwell_end
+1,0,30.0,0,-30.0,-30.00,2026-12-01T13:17:18.125,2026-12-01T13:17:25.181,2026-12-01T13:17:30.182

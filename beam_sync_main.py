@@ -58,6 +58,8 @@ DUT_REMOTE_DIR = "beam_sync"   # 파이 홈 디렉토리 기준 업로드 폴더
 BIAS_VAL = 0x02        # PA_BIAS 레지스터 (0x029~0x02C) 값 - beam_tilt_demo.py 와 동일
 GAIN_VAL = 0xA5        # 전 칩/채널 공통 gain index
 AGENT_WATCHDOG_S = 60  # 이 시간 동안 노트북 명령이 없으면 DUT가 스스로 전원 차단
+DUT_REPLY_TIMEOUT_S = 30   # BEAM/PING 응답 대기 한도. Wi-Fi 가 잠깐 끊겼다 돌아오는 경우를 견디도록 넉넉히
+DUT_SLOW_REPLY_WARN_S = 2  # 응답이 이보다 늦으면 로그에 경고 (Wi-Fi 품질 확인용)
 
 # 실측 보정: 공칭 빔 각도 -> 실제로 phase 계산에 쓸 각도
 # (beam_tilt_demo.py 에서는 +-20도가 반대로 나와서 {20: -20, -20: 20} 을 사용했었음.
@@ -298,7 +300,26 @@ class DutLink:
         finally:
             sftp.close()
 
+    def disable_wifi_power_save(self):
+        """파이 Wi-Fi 절전 모드를 끈다 (절전 모드는 응답 지연/끊김의 흔한 원인).
+        sudo 비밀번호가 필요하면 GUI 에서 받은 비밀번호로 시도. 실패해도 진행에는 영향 없음."""
+        cmd = ("sudo -S -p '' iw dev wlan0 set power_save off 2>&1; "
+               "iw dev wlan0 get power_save 2>&1; "
+               "iw dev wlan0 link 2>&1 | grep -E 'signal|tx bitrate'")
+        try:
+            stdin, stdout, _ = self.client.exec_command(cmd, timeout=15)
+            if self.password:
+                stdin.write(self.password + "\n")
+                stdin.flush()
+            stdin.channel.shutdown_write()   # 비밀번호가 없을 때 sudo 가 입력을 무한정 기다리지 않게
+            for line in stdout.read().decode("utf-8", "replace").splitlines():
+                if line.strip():
+                    log(f"[DUT][wifi] {line.strip()}")
+        except Exception as e:
+            log(f"[DUT][wifi][warn] 절전 모드 해제 실패: {e}")
+
     def start(self):
+        self.disable_wifi_power_save()
         self.chan = self.client.get_transport().open_session()
         self.chan.exec_command(
             f"cd ~/{self.remote_dir} && exec python3 -u beam_sync_agent.py --watchdog {self.watchdog:g}")
@@ -334,12 +355,17 @@ class DutLink:
                 raise DutError(f"unexpected reply: {reply}")
             return reply
 
-    def request(self, cmd, timeout=10):
+    def request(self, cmd, timeout=None):
+        timeout = timeout or DUT_REPLY_TIMEOUT_S
         with self.lock:
             self.stdin.write((cmd + "\n").encode())
             self.stdin.flush()
-            self.last_tx = time.monotonic()
-            return self._read_reply(timeout, expect="OK")
+            t0 = self.last_tx = time.monotonic()
+            reply = self._read_reply(timeout, expect="OK")
+        dt = time.monotonic() - t0
+        if dt > DUT_SLOW_REPLY_WARN_S and cmd.split()[0] in ("BEAM", "PING", "CAL"):
+            log(f"[DUT][warn] 응답 지연 {dt:.1f}s ({cmd.split()[0]}) - Wi-Fi 상태 확인 필요")
+        return reply
 
     def keepalive(self):
         """긴 대기 중에 호출. 에이전트 watchdog 이 만료되지 않도록 주기적으로 PING."""
@@ -402,7 +428,7 @@ class NullDut:
     def connect(self): pass
     def upload(self): pass
     def start(self): pass
-    def request(self, cmd, timeout=10): return f"OK (no dut) {cmd}"
+    def request(self, cmd, timeout=None): return f"OK (no dut) {cmd}"
     def keepalive(self): pass
     def close(self): pass
 
